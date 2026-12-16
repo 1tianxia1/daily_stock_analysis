@@ -5052,6 +5052,56 @@ class DataFetcherManager:
                 ["not supported"],
             )
 
+        # --- 妙想主力资金流（配置 MX_APIKEY 时作为主源）-----------------------
+        # 背景：基本面阶段总预算默认仅 8 秒，海外 Actions 上 valuation + fundamental_bundle
+        # （AkShare/东财）常因限流重试耗尽预算，导致资金流阶段 budget<=0 直接 failed，
+        # 作为补充源的妙想根本没机会执行。这里让妙想成为 A 股资金流主源：使用独立的
+        # 保底预算（不受上游 budget 耗尽影响），优先直连妙想 AI-SaaS 接口取数；成功即
+        # 返回 ok，失败再回退到下方原有的 AkShare 主链路，保持 fail-open 语义。
+        mx_primary_budget = float(getattr(config, "mx_capital_flow_budget_seconds", 6.0))
+        mx_primary_budget = max(4.0, min(mx_primary_budget, 15.0))
+        mx_primary_fetchers = [
+            f for f in self._get_fetchers_snapshot()
+            if getattr(f, "name", "") == "MiaoxiangFetcher"
+            and callable(getattr(f, "get_capital_flow", None))
+            and "cn" in (getattr(f, "capital_flow_markets", None) or set())
+        ]
+        for mx_fetcher in mx_primary_fetchers:
+            mx_payload, mx_err, mx_ms = self._run_with_timeout(
+                lambda f=mx_fetcher: f.get_capital_flow(stock_code),
+                mx_primary_budget,
+                "capital_flow_miaoxiang_primary",
+                quarantine_key=(mx_fetcher.name, "capital_flow"),
+            )
+            mx_flow = mx_payload.get("stock_flow") if isinstance(mx_payload, dict) else None
+            has_mx_flow = isinstance(mx_flow, dict) and any(v is not None for v in mx_flow.values())
+            if has_mx_flow:
+                chain = self._normalize_source_chain(
+                    mx_payload.get("source_chain", ["miaoxiang:capital_flow"]),
+                    "MiaoxiangFetcher",
+                    "ok",
+                    mx_ms,
+                )
+                logger.info(
+                    "[capital flow] %s primary via MiaoxiangFetcher (%dms), stock_flow=%s",
+                    stock_code, mx_ms, mx_flow,
+                )
+                return self._build_fundamental_block(
+                    "ok",
+                    {
+                        "stock_flow": mx_flow,
+                        "sector_rankings": mx_payload.get("sector_rankings", {"top": [], "bottom": []}),
+                    },
+                    chain,
+                    list(mx_payload.get("errors", [])),
+                )
+            if mx_err:
+                logger.warning(
+                    "[capital flow] MiaoxiangFetcher primary failed for %s: %s",
+                    stock_code, mx_err,
+                )
+        # 妙想主源未取到数据 → 继续下方原有链路（AkShare 主源 + 补充源），保证兼容。
+
         if timeout <= 0:
             return self._build_fundamental_block(
                 "failed",
