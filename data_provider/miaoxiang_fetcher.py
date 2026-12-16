@@ -6,10 +6,16 @@
     不参与日线 K 线主链路（`_DAILY_MARKET_FETCHER_SUPPORT` 中支持市场为空集）。
 
 数据来源：
-    妙想量化 API（MX_API），自然语言查询返回结构化表格：
-    POST https://mkapi2.dfcfs.com/finskillshub/api/claw/query
-    Header: apikey: <MX_APIKEY>
-    Body:   {"toolQuery": "<自然语言查询>"}
+    支持两代妙想 API，自然语言查询返回结构化表格：
+    - 新版（EM_API_KEY，em_ 开头）：
+      POST https://ai-saas.eastmoney.com/proxy/b/mcp/tool/searchData
+      Header: em_api_key: <MX_APIKEY>
+      Body:   {"query": "...", "toolContext": {"callId": ..., "userInfo": {"userId": ...}}}
+    - 旧版（MX_APIKEY，mkt_ 开头）：
+      POST https://mkapi2.dfcfs.com/finskillshub/api/claw/query
+      Header: apikey: <MX_APIKEY>
+      Body:   {"toolQuery": "<自然语言查询>"}
+    两代接口返回同构的 dataTableDTOList，解析逻辑共用。
 
 启用条件：
     配置 MX_APIKEY 后由 DataFetcherManager 自动实例化。
@@ -19,6 +25,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -37,6 +44,8 @@ logger = logging.getLogger(__name__)
 
 # 妙想 API 基础地址（国内直连）
 MX_API_BASE_URL = "https://mkapi2.dfcfs.com/finskillshub/api/claw/query"
+# 新版妙想 AI-SaaS 查数接口（配 em_ 开头的 EM_API_KEY 时使用）
+MX_SAAS_SEARCH_URL = "https://ai-saas.eastmoney.com/proxy/b/mcp/tool/searchData"
 
 # 查询结果缓存 TTL（秒）：同一股票的资金流/筹码短期内复用，降低配额消耗
 MX_CACHE_TTL_SECONDS = 300.0
@@ -109,6 +118,8 @@ class MiaoxiangFetcher(BaseFetcher):
         self.priority = int(priority)
         self.timeout = int(timeout)
         self.base_url = base_url.rstrip("/")
+        # em_ 开头的 Key 走新版 AI-SaaS 接口，其余（mkt_ 等）走旧版 MX_API。
+        self._use_saas = self.api_key.startswith("em_")
         self._cache_ttl = float(cache_ttl)
         self._cache: Dict[str, Tuple[float, Any]] = {}
         self._cache_lock = threading.Lock()
@@ -136,12 +147,29 @@ class MiaoxiangFetcher(BaseFetcher):
             if wait > 0:
                 time.sleep(wait)
             try:
-                response = requests.post(
-                    self.base_url,
-                    headers={"apikey": self.api_key, "Content-Type": "application/json"},
-                    json={"toolQuery": tool_query},
-                    timeout=self.timeout,
-                )
+                if self._use_saas:
+                    # 新版 AI-SaaS 接口：em_api_key 鉴权，body 需带 toolContext
+                    call_id = f"call_{uuid.uuid4().hex[:8]}"
+                    user_id = f"user_{uuid.uuid4().hex[:8]}"
+                    response = requests.post(
+                        MX_SAAS_SEARCH_URL,
+                        headers={"em_api_key": self.api_key, "Content-Type": "application/json"},
+                        json={
+                            "query": tool_query,
+                            "toolContext": {
+                                "callId": call_id,
+                                "userInfo": {"userId": user_id},
+                            },
+                        },
+                        timeout=self.timeout,
+                    )
+                else:
+                    response = requests.post(
+                        self.base_url,
+                        headers={"apikey": self.api_key, "Content-Type": "application/json"},
+                        json={"toolQuery": tool_query},
+                        timeout=self.timeout,
+                    )
                 response.raise_for_status()
                 payload = response.json()
             except requests.RequestException as exc:
@@ -151,23 +179,31 @@ class MiaoxiangFetcher(BaseFetcher):
         finally:
             self._request_lock.release()
 
-        if payload.get("status") != 0:
+        # 旧版成功 status=0；新版 AI-SaaS 成功 status=0 且 code=200。
+        _status = payload.get("status")
+        _code = payload.get("code")
+        _status_ok = _status in (0, "0", 200, "200") or (_status is None and _code in (0, "0", 200, "200"))
+        if not _status_ok:
             message = str(payload.get("message", ""))[:120]
-            raise DataFetchError(f"妙想 API 返回错误: status={payload.get('status')} {message}")
+            raise DataFetchError(f"妙想 API 返回错误: status={_status} code={_code} {message}")
 
-        # 兼容两种官方返回形态（有限的显式候选路径，不做递归兜底）：
-        #   A. 实测形态:  data.data.searchDataResultDTO.dataTableDTOList
-        #   B. 公开文档:  data.dataTableDTOList
+        # 兼容三种官方返回形态（有限的显式候选路径，不做递归兜底）：
+        #   A. 旧版实测:  data.data.searchDataResultDTO.dataTableDTOList
+        #   B. 新版 AI-SaaS: data.searchDataResultDTO.dataTableDTOList
+        #   C. 公开文档:  data.dataTableDTOList
         tables: list = []
         data_node = payload.get("data")
         if isinstance(data_node, dict):
-            candidate_a = (
+            nested_data = (
                 data_node.get("data", {})
                 if isinstance(data_node.get("data"), dict) else {}
-            ).get("searchDataResultDTO", {})
-            candidate_a = candidate_a.get("dataTableDTOList") if isinstance(candidate_a, dict) else None
+            )
+            srd_old = nested_data.get("searchDataResultDTO", {})
+            srd_new = data_node.get("searchDataResultDTO", {})
+            candidate_a = srd_old.get("dataTableDTOList") if isinstance(srd_old, dict) else None
+            candidate_new = srd_new.get("dataTableDTOList") if isinstance(srd_new, dict) else None
             candidate_b = data_node.get("dataTableDTOList")
-            for candidate in (candidate_a, candidate_b):
+            for candidate in (candidate_a, candidate_new, candidate_b):
                 if isinstance(candidate, list) and candidate:
                     tables = [t for t in candidate if isinstance(t, dict)]
                     break
@@ -343,10 +379,12 @@ class MiaoxiangFetcher(BaseFetcher):
             return result
         # Natural-language responses may include prices or ratios before the amount.
         # Only explicit monetary metrics may feed currency-valued stock_flow fields.
-        amount_labels = {"主力净流入", "主力净流入资金", "主力净流入金额"}
+        # 只让明确的金额类指标进入资金流字段。新版 AI-SaaS 接口可能返回
+        # 带前缀的标签（如「(区间)主力净流入资金」），故用子串匹配而非精确匹配。
+        amount_keywords = ("主力净流入",)
         amount_tables = [
             table for table in tables
-            if any(label in amount_labels for label in self._table_labels(table))
+            if any(kw in label for label in self._table_labels(table) for kw in amount_keywords)
         ]
         target = self._find_table_by_label(amount_tables, "主力净流入")
         if target is None:
@@ -356,7 +394,10 @@ class MiaoxiangFetcher(BaseFetcher):
         rows = self._table_rows(target)
         series: List[Tuple[str, Optional[float]]] = []
         for row in rows:
-            label = next((k for k in row if k in amount_labels), None)
+            label = next(
+                (k for k in row if k != "_date" and any(kw in k for kw in amount_keywords)),
+                None,
+            )
             value = _parse_money_yuan(row.get(label)) if label is not None else None
             # Keep missing observations in their original trading window; dropping
             # them would backfill today's value or compress a 5/10-day aggregate.
